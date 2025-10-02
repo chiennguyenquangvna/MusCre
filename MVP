@@ -1,0 +1,226 @@
+version: "3.9"
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: pass
+      POSTGRES_DB: aimusic
+    ports: ["5432:5432"]
+
+  redis:
+    image: redis:7
+    ports: ["6379:6379"]
+
+  minio:
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio123
+    ports: ["9000:9000","9001:9001"]
+
+  api:
+    build: ./apps/api
+    env_file: .env.dev
+    ports: ["8000:8000"]
+    depends_on: [db, redis, minio]
+
+  worker:
+    build: ./apps/worker
+    env_file: .env.dev
+    depends_on: [api, redis, db, minio]
+
+  web:
+    build: ./apps/web
+    env_file: .env.dev
+    ports: ["3000:3000"]
+    depends_on: [api]
+DATABASE_URL=postgresql+psycopg2://postgres:pass@db:5432/aimusic
+REDIS_URL=redis://redis:6379/0
+S3_ENDPOINT=http://minio:9000
+S3_ACCESS_KEY=minio
+S3_SECRET_KEY=minio123
+S3_BUCKET=aimusic
+SAMPLING_RATE=44100
+MAX_DURATION_SEC=30
+USE_MUSICGEN=false
+MUSICGEN_MODEL_ID=facebook/musicgen-small
+MUSICGEN_DTYPE=float32
+FROM python:3.11-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+fastapi
+uvicorn[standard]
+SQLAlchemy
+psycopg2-binary
+redis
+rq
+boto3
+import os, uuid, datetime as dt
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from sqlalchemy import create_engine, Column, String, Integer, DateTime, Text, JSON
+from sqlalchemy.orm import sessionmaker, declarative_base
+import redis
+from rq import Queue
+import boto3
+from botocore.client import Config
+
+DB = os.getenv("DATABASE_URL")
+REDIS_URL = os.getenv("REDIS_URL")
+S3_ENDPOINT = os.getenv("S3_ENDPOINT")
+S3_BUCKET = os.getenv("S3_BUCKET", "aimusic")
+
+engine = create_engine(DB)
+Session = sessionmaker(bind=engine)
+Base = declarative_base()
+
+class Generation(Base):
+    __tablename__ = "generations"
+    id = Column(String, primary_key=True, default=lambda: str(uuid.uuid4()))
+    prompt = Column(Text)
+    status = Column(String, default="pending")
+    wav_key = Column(String)
+    mp3_key = Column(String)
+    created_at = Column(DateTime, default=dt.datetime.utcnow)
+
+Base.metadata.create_all(engine)
+
+r = redis.from_url(REDIS_URL)
+q = Queue("gen", connection=r)
+
+s3 = boto3.client("s3", endpoint_url=S3_ENDPOINT,
+                  aws_access_key_id=os.getenv("S3_ACCESS_KEY"),
+                  aws_secret_access_key=os.getenv("S3_SECRET_KEY"),
+                  config=Config(signature_version="s3v4"))
+
+app = FastAPI()
+
+class Req(BaseModel):
+    prompt: str
+
+@app.post("/v1/generations")
+def create(req: Req):
+    db = Session()
+    g = Generation(prompt=req.prompt)
+    db.add(g); db.commit(); db.refresh(g)
+    q.enqueue("tasks.generate_track", g.id, g.prompt, job_timeout=600)
+    return {"id": g.id, "status": g.status}
+
+@app.get("/v1/generations/{gid}")
+def get(gid: str):
+    db = Session()
+    g = db.get(Generation, gid)
+    if not g: raise HTTPException(404)
+    url = lambda key: s3.generate_presigned_url("get_object",
+            Params={"Bucket": S3_BUCKET,"Key":key}, ExpiresIn=3600) if key else None
+    return {"id": g.id,"status": g.status,"wav_url": url(g.wav_key),"mp3_url": url(g.mp3_key)}
+FROM python:3.11-slim
+RUN apt-get update && apt-get install -y ffmpeg
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+CMD ["python","run_worker.py"]
+redis
+rq
+SQLAlchemy
+psycopg2-binary
+boto3
+numpy
+scipy
+torch
+transformers
+accelerate
+sentencepiece
+import os, numpy as np
+from scipy.io import wavfile
+
+USE_MUSICGEN = os.getenv("USE_MUSICGEN","false").lower() == "true"
+MODEL_ID = os.getenv("MUSICGEN_MODEL_ID","facebook/musicgen-small")
+
+def write_wav(path, data, sr): wavfile.write(path, sr, data)
+
+def synth(duration, sr):
+    t = np.linspace(0, duration, int(sr*duration), endpoint=False)
+    sig = 0.5*np.sin(2*np.pi*220*t)
+    return (sig*32767).astype(np.int16)
+
+def generate(prompt, duration, sr):
+    if not USE_MUSICGEN: return synth(duration, sr)
+    import torch
+    from transformers import AutoProcessor, MusicgenForConditionalGeneration
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    processor = AutoProcessor.from_pretrained(MODEL_ID)
+    model = MusicgenForConditionalGeneration.from_pretrained(MODEL_ID).to(device)
+    inputs = processor(text=[prompt], return_tensors="pt").to(device)
+    audio = model.generate(**inputs, max_new_tokens=duration*50)
+    wav = audio[0,0].cpu().numpy()
+    return (wav/np.max(abs(wav))*32767).astype(np.int16)
+import os, tempfile, subprocess, datetime as dt
+from sqlalchemy import create_engine, update, Column, String, DateTime, Text
+from sqlalchemy.orm import sessionmaker, declarative_base
+import boto3
+from botocore.client import Config
+from generate_audio import generate, write_wav
+
+DB = os.getenv("DATABASE_URL")
+S3_ENDPOINT=os.getenv("S3_ENDPOINT"); S3_BUCKET=os.getenv("S3_BUCKET","aimusic")
+SR=int(os.getenv("SAMPLING_RATE","44100"))
+
+engine=create_engine(DB); Session=sessionmaker(bind=engine); Base=declarative_base()
+class Generation(Base): __tablename__="generations"; id=Column(String,primary_key=True);prompt=Column(Text);status=Column(String);wav_key=Column(String);mp3_key=Column(String);created_at=Column(DateTime,default=dt.datetime.utcnow)
+
+s3=boto3.client("s3",endpoint_url=S3_ENDPOINT,
+    aws_access_key_id=os.getenv("S3_ACCESS_KEY"),
+    aws_secret_access_key=os.getenv("S3_SECRET_KEY"),
+    config=Config(signature_version="s3v4"))
+
+def generate_track(gid,prompt,duration=10,seed=None):
+    db=Session(); db.execute(update(Generation).where(Generation.id==gid).values(status="running")); db.commit()
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            wav=f"{td}/{gid}.wav"; mp3=f"{td}/{gid}.mp3"
+            audio=generate(prompt,duration,SR); write_wav(wav,audio,SR)
+            subprocess.run(["ffmpeg","-y","-i",wav,mp3],check=True)
+            wkey,fkey=f"tracks/{gid}.wav",f"tracks/{gid}.mp3"
+            s3.upload_file(wav,S3_BUCKET,wkey); s3.upload_file(mp3,S3_BUCKET,fkey)
+        db.execute(update(Generation).where(Generation.id==gid).values(status="completed",wav_key=wkey,mp3_key=fkey)); db.commit()
+    except Exception as e:
+        db.execute(update(Generation).where(Generation.id==gid).values(status="failed")); db.commit(); raise
+import os, redis
+from rq import Worker, Queue, Connection
+r=redis.from_url(os.getenv("REDIS_URL"))
+with Connection(r): Worker(["gen"]).work()
+FROM node:20-alpine
+WORKDIR /app
+COPY . .
+CMD ["node","server.js"]
+const http=require('http'),fs=require('fs'),path=require('path');
+const port=3000; const base=__dirname;
+http.createServer((req,res)=>{
+  let p=req.url.split('?')[0]; if(p==='/')p='/index.html';
+  const f=path.join(base,p); fs.readFile(f,(e,d)=>{
+    if(e){res.writeHead(404);res.end('404');return;}
+    res.writeHead(200);res.end(d);
+  });
+}).listen(port,'0.0.0.0',()=>console.log("Web on",port));
+<!doctype html><html><body>
+<h1>AI Music MVP</h1>
+<input id=p value="V-Pop vui tươi"> <button onclick="go()">Generate</button>
+<div id=out></div>
+<script>
+async function go(){
+ let r=await fetch("http://localhost:8000/v1/generations",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({prompt:document.getElementById('p').value})});
+ let j=await r.json(); let div=document.getElementById('out'); div.innerHTML="ID:"+j.id;
+ setInterval(async()=>{let x=await (await fetch("http://localhost:8000/v1/generations/"+j.id)).json(); div.innerHTML=JSON.stringify(x)},2000);
+}
+</script>
+</body></html>
+git clone <repo của bạn>
+cd ai-music-mvp
+docker compose up --build
